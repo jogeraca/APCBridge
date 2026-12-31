@@ -11,6 +11,11 @@ sys.path.insert(0, APP_DIR)
 
 import APCAPI as apcapi  # noqa: E402
 
+# No real device answers in tests: do not wait for one, and keep repeat timers out of the way.
+apcapi.FETCH_WAIT = 0
+apcapi.SESSION_GAP = 0
+apcapi.COMMAND_REPEAT_DELAY = 3600
+
 
 def prop(name, direction="input", base_type="boolean"):
     return {"property": {

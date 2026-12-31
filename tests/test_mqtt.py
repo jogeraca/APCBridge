@@ -12,7 +12,6 @@ class MqttTest(BridgeTestCase):
         super().setUp()
         self.client = mock.Mock()
         self.bridge = main.MqttBridge(self.api, self.client)
-        self.device.take_pending()
 
     def published(self):
         return {c.args[0]: (c.kwargs.get("payload") if "payload" in c.kwargs else c.args[1]) for c in self.client.publish.call_args_list}

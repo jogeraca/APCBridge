@@ -44,7 +44,6 @@ class HttpTest(BridgeTestCase):
         self.fake = FakeDevice("http://127.0.0.1:%d" % self.api.server.server_address[1])
 
     def test_command_reaches_the_device_and_marks_it_online(self):
-        self.device.take_pending()
         self.device.set_property("usb1", 1)
         self.assertEqual(self.fake.key_exchange().status_code, 200)
         commands = self.fake.fetch_commands()
@@ -54,13 +53,18 @@ class HttpTest(BridgeTestCase):
         self.assertTrue(self.device.online)
         self.assertEqual(self.fake.fetch_commands()["seq_no"], 2)
 
-    def test_state_request_and_its_answer(self):
+    def test_fetch_tells_the_waiting_ping(self):
+        self.device.fetched.clear()
+        self.fake.key_exchange()
+        self.assertFalse(self.device.fetched.is_set())
+        self.fake.fetch_commands()
+        self.assertTrue(self.device.fetched.is_set())
+
+    def test_device_report_reaches_the_callback(self):
         updates = []
         self.api.on_device_update = lambda device, update: updates.append(update["data"])
         self.fake.key_exchange()
-        cmds = self.fake.fetch_commands()["data"]["cmds"]
-        self.assertEqual(cmds[0]["cmd"]["uri"], "/local_lan/property/datapoint.json")
-        r = self.fake.post_datapoint("usb1", 1, "?cmd_id=%d&status=200" % cmds[0]["cmd"]["cmd_id"])
+        r = self.fake.post_datapoint("usb1", 1, "?cmd_id=7&status=200")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(updates, [{"name": "usb1", "value": 1}])
         self.assertEqual(self.device.get_property("usb1").property["value"], 1)

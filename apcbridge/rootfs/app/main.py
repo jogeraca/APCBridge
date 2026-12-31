@@ -129,7 +129,7 @@ class MqttBridge:
         logging.info(f"MQTT: {dsn} {name} -> {state}")
 
     def on_device_update(self, device: Device, update: dict):
-        """The device reported a value, by itself or because we asked for its state."""
+        """The device reported a value."""
         data = update.get("data") if isinstance(update, dict) else None
         if not isinstance(data, dict) or "value" not in data:
             logging.debug(f"Ignoring device update without a value: {update}")
@@ -172,7 +172,6 @@ if __name__ == "__main__":
     parser.add_argument("--mqtt-user", dest='mqtt_user', help="Username for MQTT server authentication.", type=str, default=config.get('mqtt', {}).get('user'), required=False)
     parser.add_argument("--mqtt-pass", dest='mqtt_pass', help="Password for MQTT server authentication.", type=str, default=config.get('mqtt', {}).get('pass'), required=False)
     parser.add_argument("--log-level", dest='log_level', help="Log verbosity.", type=str, choices=list(LOG_LEVELS), default="info", required=False)
-    parser.add_argument("--no-state-sync", dest='sync_state', help="Do not ask the device for its real state.", action='store_false')
 
     args = parser.parse_args()
 
@@ -188,7 +187,7 @@ if __name__ == "__main__":
         with open("config.json", "w") as f:
             f.write(jsonpickle.encode(config, indent=4, unpicklable=False))
 
-    api = APCAPI(args.bind, args.port, sync_state=args.sync_state)
+    api = APCAPI(args.bind, args.port)
 
     while api.server is None:
         time.sleep(0.25)

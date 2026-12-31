@@ -13,8 +13,9 @@ import AylaCloudAPI
 PING_TIMEOUT = 10           # seconds to wait for the device on each local request
 PING_RETRIES = 3
 IP_REFRESH_COOLDOWN = 300   # minimum seconds between cloud lookups of device IPs
-STATE_REFRESH_INTERVAL = 300  # seconds between periodic requests for the device's real state
-STATE_CONFIRM_DELAY = 1.0   # seconds to wait after delivering a command before asking for its result
+FETCH_WAIT = 5              # seconds to wait for the device to fetch its commands after a ping
+SESSION_GAP = 0.5           # seconds to leave the device alone after a fetch, so it can apply the commands
+COMMAND_REPEAT_DELAY = 2.0  # seconds after delivering a command before sending it once more
 
 api = None
 
@@ -56,6 +57,7 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
             self._set_response()
             self.wfile.write(resp.encode('utf-8'))
             device.set_online(True)
+            device.fetched.set()
 
             logging.debug(f"GET request\nHost: {host_ip}\nPath: {self.path}\nPlaintext Response: {data}\nEncrypted Response: {resp}\n")
 
@@ -168,8 +170,6 @@ class DeviceProperty:
         return {"property": {"base_type":self.property["base_type"],"value":self.property["value"],"metadata":None,"name":self.property["name"]}}
 
 class Device:
-    sync_state = True   # ask the device for its real state (set by APCAPI)
-
     def __init__(self, name, dsn, lan_ip, key, lan_enabled, properties, Lanip):
         self.name = name
         self.dsn = dsn
@@ -185,9 +185,9 @@ class Device:
         # Set when a command is queued, so the ping loop notifies the device right away.
         self.wake = threading.Event()
         self.online = None          # None until the first ping tells us
-        self._state_requested = True
-        self._last_state_request = time.monotonic()
-        self._cmd_id = 0
+        # Set when the device fetches its commands; a ping waits for it before returning.
+        self.fetched = threading.Event()
+        self._pending_is_repeat = False
 
         self.properties = []
         for prop in properties:
@@ -206,11 +206,16 @@ class Device:
         for attempt in range(1, PING_RETRIES + 1):
             try:
                 logging.debug("Sending {} to {} (attempt {}/{})".format(kind, tried_ip, attempt, PING_RETRIES))
+                self.fetched.clear()
                 r = self._local_reg(notify)
                 if r.status_code != 202:
                     logging.warning("{} to {} failed with status code {}".format(kind, tried_ip, r.status_code))
                 else:
                     self.set_online(True)
+                    # One session at a time: the device drops commands if it is told to start
+                    # a new session while it is still fetching and applying the previous one.
+                    if self.fetched.wait(FETCH_WAIT):
+                        time.sleep(SESSION_GAP)
                 return
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
                 # Once the device is known to be offline, keep the repeated failures out of the log.
@@ -241,7 +246,6 @@ class Device:
             return
         self.online = online
         if online:
-            self.request_state()   # it may have changed while we could not see it
             logging.info("Device {} ({}) is online at {}".format(self.name, self.dsn, self.lan_ip))
         else:
             logging.warning("Device {} ({}) is not answering at {}".format(self.name, self.dsn, self.lan_ip))
@@ -262,19 +266,6 @@ class Device:
         if prop is not None and "value" in data:
             prop.set_value(data["value"])
 
-    def request_state(self):
-        """Ask the device for its real state on its next fetch."""
-        with self._pending_lock:
-            self._state_requested = True
-            self._last_state_request = time.monotonic()
-
-    def _state_cmds(self):
-        cmds = []
-        for name in self.switch_property_names():
-            self._cmd_id += 1
-            cmds.append({"cmd": {"cmd_id": self._cmd_id, "method": "GET", "resource": "property.json?name=" + name, "data": "none", "uri": "/local_lan/property/datapoint.json"}})
-        return cmds
-
     def get_writeable_property_names(self):
         names = []
         for dp in self.properties:
@@ -293,36 +284,45 @@ class Device:
         prop = self.get_property(name)
         with self._pending_lock:
             prop.set_value(value)
+            queued = self.data_pending.get("properties", [])
+            if any(p["property"]["name"] == name and p["property"]["value"] == value for p in queued):
+                return   # same command already waiting: a second notify would only disturb the device
             # Keep only the latest value per property.
-            queued = [p for p in self.data_pending.get("properties", []) if p["property"]["name"] != name]
+            queued = [p for p in queued if p["property"]["name"] != name]
             queued.append(prop.toJSON())
             self.data_pending["properties"] = queued
+            self._pending_is_repeat = False
         self.wake.set()
 
     def take_pending(self):
-        """What the device gets on a fetch: queued commands, else a state request if one is due.
+        """Hand the queued commands to the device, and schedule sending them once more.
 
-        The two never travel together, so a device that rejected the state request
-        would still get its commands.
+        The device does not confirm what it applied, so each command is delivered
+        twice; setting the same value again is harmless.
         """
-        confirm = False
         with self._pending_lock:
             pending = self.data_pending
             self.data_pending = {}
-            if pending:
-                confirm = self.sync_state
-            elif self.sync_state and self._state_requested:
-                self._state_requested = False
-                pending = {"cmds": self._state_cmds()}
-        if confirm:
-            # Give the device a moment to apply the command, then ask what it ended up with.
-            timer = threading.Timer(STATE_CONFIRM_DELAY, self._confirm_state)
+            names = [p["property"]["name"] for p in pending.get("properties", [])]
+            repeat = bool(names) and not self._pending_is_repeat
+            self._pending_is_repeat = False
+        if repeat:
+            timer = threading.Timer(COMMAND_REPEAT_DELAY, self._repeat_commands, [names])
             timer.daemon = True
             timer.start()
         return pending
 
-    def _confirm_state(self):
-        self.request_state()
+    def _repeat_commands(self, names):
+        with self._pending_lock:
+            queued = self.data_pending.get("properties", [])
+            waiting = {p["property"]["name"] for p in queued}
+            # Current values, so a newer command for the same property wins.
+            again = [self.get_property(name).toJSON() for name in names if name not in waiting]
+            if not again:
+                return
+            if not queued:
+                self._pending_is_repeat = True
+            self.data_pending["properties"] = queued + again
         self.wake.set()
 
     def ping_forever(self, interval=30):
@@ -331,8 +331,6 @@ class Device:
         while True:
             notify = self.wake.wait(interval)
             self.wake.clear()
-            if time.monotonic() - self._last_state_request >= STATE_REFRESH_INTERVAL:
-                self.request_state()
             self.ping(notify=1 if notify else 0)
 
 class APCAPI:
@@ -341,7 +339,7 @@ class APCAPI:
     on_device_update: Callable = None
     on_device_availability: Callable = None
 
-    def __init__(self, ip, port, sync_state=True):
+    def __init__(self, ip, port):
         global api
 
         self.ip = ip
@@ -359,7 +357,6 @@ class APCAPI:
 
         for device in devices_list:
             self.devices.append(Device(**device))
-            self.devices[-1].sync_state = sync_state
 
         api = self
 

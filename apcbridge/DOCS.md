@@ -73,15 +73,14 @@ the cloud token expires, which it needs to find a device whose IP changed.
 | `mqtt_port` | MQTT broker port. | `1883` |
 | `mqtt_user` | MQTT username. Empty = use the credentials from the Mosquitto add-on. | `""` |
 | `mqtt_pass` | MQTT password. | `""` |
-| `sync_state` | Ask the device for its real state at start, every 5 minutes and after each command. Turn off if the switches misbehave. | `true` |
 | `log_level` | Add-on log verbosity. `info` shows commands, state reports and problems; `debug` adds every request exchanged with the device. | `info` |
 
 ## Switch state and availability
 
-- A switch changes in Home Assistant as soon as you toggle it. With
-  `sync_state` on, the bridge then asks the device what it ended up with and
-  corrects the switch if needed. It asks again every 5 minutes, so changes
-  made on the device itself show up too.
+- A switch changes in Home Assistant as soon as you toggle it. The device
+  does not confirm what it applied, so the state shown is the last one you
+  asked for, and the bridge sends each command a second time two seconds
+  later in case the first one was lost.
 - A switch shows as **unavailable** when its device stops answering the
   bridge, or when the bridge itself is not running. It comes back by itself.
 - If the MQTT broker is not up when the add-on starts, or goes away later,
