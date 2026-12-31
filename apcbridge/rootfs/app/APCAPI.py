@@ -13,10 +13,15 @@ import AylaCloudAPI
 PING_TIMEOUT = 10           # seconds to wait for the device on each local request
 PING_RETRIES = 3
 IP_REFRESH_COOLDOWN = 300   # minimum seconds between cloud lookups of device IPs
+STATE_REFRESH_INTERVAL = 300  # seconds between periodic requests for the device's real state
+STATE_CONFIRM_DELAY = 1.0   # seconds to wait after delivering a command before asking for its result
 
 api = None
 
 class APCAPIHttpServer(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        logging.debug("%s - %s", self.address_string(), format % args)
+
     def _set_response(self):
         self.send_response(200)
         self.send_header('Content-type', 'application/json')
@@ -33,6 +38,12 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
 
+            if device.crypt_config is None:
+                logging.warning("Device " + host_ip + " asked for commands before a key exchange")
+                self.send_response(500)
+                self.end_headers()
+                return
+
             # Take the queued commands atomically so one arriving right now is not lost.
             dataPendJsonStr = json.dumps(device.take_pending()).replace(" ", "")
             data = b'{"seq_no":' + str(device.seq_no).encode('utf-8') + b',"data":' + dataPendJsonStr.encode('utf-8') + b'}'
@@ -44,8 +55,9 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
 
             self._set_response()
             self.wfile.write(resp.encode('utf-8'))
+            device.set_online(True)
 
-            logging.info(f"GET request\nHost: {host_ip}\nPath: {self.path}\nPlaintext Response: {data}\nEncrypted Response: {resp}\n")
+            logging.debug(f"GET request\nHost: {host_ip}\nPath: {self.path}\nPlaintext Response: {data}\nEncrypted Response: {resp}\n")
 
         else:
             self.send_response(400)
@@ -60,7 +72,7 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
             device = api.get_device_by_key_id(body_json["key_exchange"]["key_id"])
 
             if device == None:
-                logging.error("Device with key_id " + body_json["key_exchange"]["key_id"] + " not found")
+                logging.error("Device with key_id {} not found".format(body_json["key_exchange"]["key_id"]))
                 self.send_response(500)
                 self.end_headers()
                 return
@@ -80,7 +92,7 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
             self._set_response()
             self.wfile.write(resp.encode('utf-8'))
 
-            logging.info(f"POST request\nHost: {device.lan_ip}\nPath: {self.path}\nBody: {post_data.decode('utf-8')}\nResponse: {resp}\n")
+            logging.debug(f"POST request\nHost: {device.lan_ip}\nPath: {self.path}\nBody: {post_data.decode('utf-8')}\nResponse: {resp}\n")
             logging.debug(f"Encryption Paramters\nAppSignKey: {config.app_sign_key().hex()}\nAppCryptoKey: {config.app_crypto_key().hex()}\nAppIvSeed: {config.app_iv_seed().hex()}\nDevSignKey: {config.dev_sign_key().hex()}\n")
 
         elif(self.path.startswith("/local_lan/property/datapoint.json")):
@@ -97,16 +109,29 @@ class APCAPIHttpServer(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
 
+            if device.crypt_config is None:
+                logging.warning("Device " + host_ip + " sent a datapoint before a key exchange")
+                self.send_response(500)
+                self.end_headers()
+                return
+
             enc = b64decode(body_json["enc"])
             sign = b64decode(body_json["sign"])
-            dec = device.crypt_config.decryptAndVerify(enc, sign)
+            dec = device.crypt_config.decryptAndVerify(enc, sign).rstrip(b'\x00')
 
             self._set_response()
             self.wfile.write(post_data)
-            logging.info(f"POST request\nHost: {host_ip}\nPath: {self.path}\nBody: {post_data.decode('utf-8')}\nDecrypted Body: {dec.decode('utf-8')}\n")
+            logging.debug(f"POST request\nHost: {host_ip}\nPath: {self.path}\nBody: {post_data.decode('utf-8')}\nDecrypted Body: {dec.decode('utf-8', errors='replace')}\n")
 
+            try:
+                update = json.loads(dec.decode('utf-8'))
+            except ValueError:
+                logging.warning("Could not parse datapoint from {}: {!r}".format(host_ip, dec))
+                return
+
+            device.apply_update(update)
             if api.on_device_update:
-                api.on_device_update(device, json.loads(dec.decode('utf-8')))
+                api.on_device_update(device, update)
 
         # temporary endpoint to set setting values on the device
         # elif(self.path == "/set_device_property"):
@@ -143,6 +168,8 @@ class DeviceProperty:
         return {"property": {"base_type":self.property["base_type"],"value":self.property["value"],"metadata":None,"name":self.property["name"]}}
 
 class Device:
+    sync_state = True   # ask the device for its real state (set by APCAPI)
+
     def __init__(self, name, dsn, lan_ip, key, lan_enabled, properties, Lanip):
         self.name = name
         self.dsn = dsn
@@ -157,6 +184,10 @@ class Device:
         self._pending_lock = threading.Lock()
         # Set when a command is queued, so the ping loop notifies the device right away.
         self.wake = threading.Event()
+        self.online = None          # None until the first ping tells us
+        self._state_requested = True
+        self._last_state_request = time.monotonic()
+        self._cmd_id = 0
 
         self.properties = []
         for prop in properties:
@@ -174,29 +205,75 @@ class Device:
         tried_ip = self.lan_ip
         for attempt in range(1, PING_RETRIES + 1):
             try:
-                logging.info("Sending {} to {} (attempt {}/{})\n".format(kind, tried_ip, attempt, PING_RETRIES))
+                logging.debug("Sending {} to {} (attempt {}/{})".format(kind, tried_ip, attempt, PING_RETRIES))
                 r = self._local_reg(notify)
-                logging.info(f"{r.request.body}")
                 if r.status_code != 202:
-                    logging.info("Request failed with status code {}".format(r.status_code))
+                    logging.warning("{} to {} failed with status code {}".format(kind, tried_ip, r.status_code))
+                else:
+                    self.set_online(True)
                 return
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-                logging.info("Request failed with connection error (attempt {}/{}): {}".format(attempt, PING_RETRIES, str(e)))
+                # Once the device is known to be offline, keep the repeated failures out of the log.
+                log = logging.debug if self.online is False else logging.warning
+                log("{} to {} failed (attempt {}/{}): {}".format(kind, tried_ip, attempt, PING_RETRIES, str(e)))
             except Exception as e:
-                logging.info("Request failed with exception {}".format(str(e)))
+                logging.error("{} to {} failed with exception {}".format(kind, tried_ip, str(e)))
                 return
 
         # Unreachable: the device may have a new IP. Another thread may already have refreshed it.
         api.refresh_device_ips()
         if self.lan_ip == tried_ip:
+            self.set_online(False)
             return
         try:
             logging.info("Retrying {} with refreshed IP {}".format(kind, self.lan_ip))
             r = self._local_reg(notify)
-            if r.status_code != 202:
-                logging.info("Retry with new IP failed with status code {}".format(r.status_code))
+            if r.status_code == 202:
+                self.set_online(True)
+                return
+            logging.warning("Retry with new IP failed with status code {}".format(r.status_code))
         except Exception as e:
-            logging.info("Retry with new IP failed with exception {}".format(str(e)))
+            logging.warning("Retry with new IP failed with exception {}".format(str(e)))
+        self.set_online(False)
+
+    def set_online(self, online):
+        if self.online == online:
+            return
+        self.online = online
+        if online:
+            self.request_state()   # it may have changed while we could not see it
+            logging.info("Device {} ({}) is online at {}".format(self.name, self.dsn, self.lan_ip))
+        else:
+            logging.warning("Device {} ({}) is not answering at {}".format(self.name, self.dsn, self.lan_ip))
+        if api.on_device_availability:
+            api.on_device_availability(self, online)
+
+    def switch_property_names(self):
+        """Properties exposed to Home Assistant as switches."""
+        return [dp.property["name"] for dp in self.properties
+                if dp.property.get("direction") == "input" and dp.property.get("base_type") == "boolean"]
+
+    def apply_update(self, update):
+        """Record a value reported by the device."""
+        data = update.get("data") if isinstance(update, dict) else None
+        if not isinstance(data, dict):
+            return
+        prop = self.get_property(data.get("name"))
+        if prop is not None and "value" in data:
+            prop.set_value(data["value"])
+
+    def request_state(self):
+        """Ask the device for its real state on its next fetch."""
+        with self._pending_lock:
+            self._state_requested = True
+            self._last_state_request = time.monotonic()
+
+    def _state_cmds(self):
+        cmds = []
+        for name in self.switch_property_names():
+            self._cmd_id += 1
+            cmds.append({"cmd": {"cmd_id": self._cmd_id, "method": "GET", "resource": "property.json?name=" + name, "data": "none", "uri": "/local_lan/property/datapoint.json"}})
+        return cmds
 
     def get_writeable_property_names(self):
         names = []
@@ -223,10 +300,30 @@ class Device:
         self.wake.set()
 
     def take_pending(self):
+        """What the device gets on a fetch: queued commands, else a state request if one is due.
+
+        The two never travel together, so a device that rejected the state request
+        would still get its commands.
+        """
+        confirm = False
         with self._pending_lock:
             pending = self.data_pending
             self.data_pending = {}
+            if pending:
+                confirm = self.sync_state
+            elif self.sync_state and self._state_requested:
+                self._state_requested = False
+                pending = {"cmds": self._state_cmds()}
+        if confirm:
+            # Give the device a moment to apply the command, then ask what it ended up with.
+            timer = threading.Timer(STATE_CONFIRM_DELAY, self._confirm_state)
+            timer.daemon = True
+            timer.start()
         return pending
+
+    def _confirm_state(self):
+        self.request_state()
+        self.wake.set()
 
     def ping_forever(self, interval=30):
         """Ping every `interval` seconds, or notify immediately when a command is queued."""
@@ -234,14 +331,17 @@ class Device:
         while True:
             notify = self.wake.wait(interval)
             self.wake.clear()
+            if time.monotonic() - self._last_state_request >= STATE_REFRESH_INTERVAL:
+                self.request_state()
             self.ping(notify=1 if notify else 0)
 
 class APCAPI:
     server: HTTPServer
     devices: list[Device]
     on_device_update: Callable = None
+    on_device_availability: Callable = None
 
-    def __init__(self, ip, port):
+    def __init__(self, ip, port, sync_state=True):
         global api
 
         self.ip = ip
@@ -259,6 +359,7 @@ class APCAPI:
 
         for device in devices_list:
             self.devices.append(Device(**device))
+            self.devices[-1].sync_state = sync_state
 
         api = self
 

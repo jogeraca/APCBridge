@@ -17,7 +17,8 @@ instance. Before installing APC Bridge you must have:
 
 ### Install and configure Mosquitto broker
 
-1. In Home Assistant, go to **Settings → Add-ons → Add-on Store**.
+1. In Home Assistant, go to **Settings → Apps** (named **Add-ons** in older
+   versions) and open the store.
 2. Search for **Mosquitto broker** (it lives under "Official add-ons").
 3. Click **Install**, wait for it to finish, then click **Start**.
 4. Enable **Start on boot** and **Watchdog** on the Info tab.
@@ -42,7 +43,8 @@ Supervisor — you can leave `mqtt_host`, `mqtt_user` and `mqtt_pass`
 
 1. Make sure the prerequisites above are met (Mosquitto running + MQTT
    integration configured).
-2. In Home Assistant, go to **Settings → Add-ons → Add-on Store**.
+2. In Home Assistant, go to **Settings → Apps** (named **Add-ons** in older
+   versions) and open the store.
 3. Click the three-dot menu → **Repositories** and add:
    `https://github.com/jogeraca/APCBridge`
 4. Install **APC Bridge** from the store.
@@ -71,7 +73,19 @@ the cloud token expires, which it needs to find a device whose IP changed.
 | `mqtt_port` | MQTT broker port. | `1883` |
 | `mqtt_user` | MQTT username. Empty = use the credentials from the Mosquitto add-on. | `""` |
 | `mqtt_pass` | MQTT password. | `""` |
-| `log_level` | Add-on log verbosity. | `info` |
+| `sync_state` | Ask the device for its real state at start, every 5 minutes and after each command. Turn off if the switches misbehave. | `true` |
+| `log_level` | Add-on log verbosity. `info` shows commands, state reports and problems; `debug` adds every request exchanged with the device. | `info` |
+
+## Switch state and availability
+
+- A switch changes in Home Assistant as soon as you toggle it. With
+  `sync_state` on, the bridge then asks the device what it ended up with and
+  corrects the switch if needed. It asks again every 5 minutes, so changes
+  made on the device itself show up too.
+- A switch shows as **unavailable** when its device stops answering the
+  bridge, or when the bridge itself is not running. It comes back by itself.
+- If the MQTT broker is not up when the add-on starts, or goes away later,
+  the bridge keeps retrying instead of stopping.
 
 ## Persistent state
 

@@ -8,7 +8,8 @@ This has been tested in a limited capacity with only an APC (Schneider Electric)
 
 ## Install as a Home Assistant OS add-on (recommended)
 
-1. In Home Assistant, go to **Settings → Add-ons → Add-on Store**.
+1. In Home Assistant, go to **Settings → Apps** (named **Add-ons** in older
+   versions) and open the store.
 2. Three-dot menu → **Repositories** → add `https://github.com/jogeraca/APCBridge`.
 3. Install **APC Bridge**.
 4. In the add-on **Configuration** tab, set `apc_email` and `apc_password`
@@ -18,8 +19,9 @@ This has been tested in a limited capacity with only an APC (Schneider Electric)
    fetches your device keys to `/data/config.json`, then starts the local
    bridge. Outlets appear automatically in HA via MQTT discovery.
 
-After the first successful start you can clear the APC Home credentials in the
-add-on config — the device keys are cached in the add-on's persistent `/data`.
+Keep the APC Home credentials in the add-on config: the device keys are cached
+in the add-on's persistent `/data`, but the bridge signs in again with them to
+find a device whose IP changed.
 
 See [`apcbridge/DOCS.md`](apcbridge/DOCS.md) for full add-on documentation.
 
@@ -45,13 +47,22 @@ See [`apcbridge/DOCS.md`](apcbridge/DOCS.md) for full add-on documentation.
    docker compose run --rm --entrypoint python3 apc-bridge /app/login.py "you@example.com" "your_password"
    ```
 
-   This writes `data/config.json` containing the auth token and device list.
+   This writes `data/config.json` containing the auth and refresh tokens and the device list.
 
 4. Start the bridge:
 
    ```bash
    docker compose up -d
    ```
+
+## Tests
+
+```bash
+pip install -r apcbridge/rootfs/app/requirements.txt
+python -m unittest discover -s tests
+```
+
+The tests need no device, broker or cloud account; they also run on every pull request.
 
 ## Todo
 - Implement WiFi setup?

@@ -1,5 +1,5 @@
 name: APC Bridge
-version: "1.0.2"
+version: "1.1.0"
 slug: apcbridge
 description: Local control of APC SurgeArrest smart surge protectors bridged to MQTT for Home Assistant.
 url: "https://github.com/jogeraca/APCBridge"
@@ -20,6 +20,7 @@ options:
   mqtt_port: 1883
   mqtt_user: ""
   mqtt_pass: ""
+  sync_state: true
   log_level: info
 schema:
   apc_email: "str?"
@@ -29,4 +30,5 @@ schema:
   mqtt_port: "port?"
   mqtt_user: "str?"
   mqtt_pass: "password?"
+  sync_state: "bool?"
   log_level: "list(trace|debug|info|notice|warning|error|fatal)"

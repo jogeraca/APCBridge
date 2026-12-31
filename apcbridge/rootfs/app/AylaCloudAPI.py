@@ -1,6 +1,5 @@
 import requests
 import logging
-import jsonpickle
 
 class Device:
     def __init__(self, access_token, name, dsn, lan_ip, key, lan_enabled) -> None:
