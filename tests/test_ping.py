@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 from unittest import mock
 
 import requests
@@ -75,14 +77,43 @@ class PingTest(PingCase):
         self.assertEqual(changes, [False])  # reported once, not on every cycle
         self.assertFalse(self.device.online)
 
-    def test_device_coming_back_is_reported_and_its_state_requested(self):
+    def test_device_coming_back_is_reported(self):
         changes = []
         self.api.on_device_availability = lambda device, online: changes.append(online)
         self.ping(lambda *a, **k: (_ for _ in ()).throw(DOWN), lambda *a, **k: response(200, []))
-        self.device.take_pending()
         self.ping(lambda *a, **k: response(202), None)
         self.assertEqual(changes, [False, True])
-        self.assertEqual(list(self.device.take_pending()), ["cmds"])
+
+
+class OneSessionAtATimeTest(PingCase):
+    def test_ping_waits_for_the_device_to_fetch_before_returning(self):
+        fetch_after, gap = 0.3, 0.2
+
+        def post(*args, **kwargs):
+            threading.Timer(fetch_after, self.device.fetched.set).start()
+            return response(202)
+
+        with mock.patch.object(apcapi, "FETCH_WAIT", 5), mock.patch.object(apcapi, "SESSION_GAP", gap):
+            started = time.monotonic()
+            self.ping(post, None)
+            elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, fetch_after + gap - 0.05)
+        self.assertLess(elapsed, 2)
+
+    def test_ping_gives_up_waiting_if_the_device_never_fetches(self):
+        with mock.patch.object(apcapi, "FETCH_WAIT", 0.2), mock.patch.object(apcapi, "SESSION_GAP", 5):
+            started = time.monotonic()
+            self.ping(lambda *a, **k: response(202), None)
+            elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.2)
+        self.assertLess(elapsed, 2)
+
+    def test_a_fetch_from_an_earlier_session_does_not_count(self):
+        self.device.fetched.set()
+        with mock.patch.object(apcapi, "FETCH_WAIT", 0.2):
+            started = time.monotonic()
+            self.ping(lambda *a, **k: response(202), None)
+        self.assertGreaterEqual(time.monotonic() - started, 0.2)
 
 
 class ExpiredTokenTest(PingCase):

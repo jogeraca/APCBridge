@@ -15,7 +15,6 @@ MQTT_HOST=$(jq -r '.mqtt_host // ""' "$CONFIG_PATH")
 MQTT_PORT=$(jq -r '.mqtt_port // 1883' "$CONFIG_PATH")
 MQTT_USER=$(jq -r '.mqtt_user // ""' "$CONFIG_PATH")
 MQTT_PASS=$(jq -r '.mqtt_pass // ""' "$CONFIG_PATH")
-SYNC_STATE=$(jq -r 'if .sync_state == false then "false" else "true" end' "$CONFIG_PATH")
 
 echo "[apcbridge] log_level=$LOG_LEVEL"
 
@@ -59,7 +58,6 @@ ARGS=(--mqtt-ip "$MQTT_HOST" --mqtt-port "$MQTT_PORT" --log-level "$LOG_LEVEL")
 [[ -n "$MQTT_USER" ]] && ARGS+=(--mqtt-user "$MQTT_USER")
 [[ -n "$MQTT_PASS" ]] && ARGS+=(--mqtt-pass "$MQTT_PASS")
 [[ -n "$BIND_IP" ]]   && ARGS+=(--bind "$BIND_IP")
-[[ "$SYNC_STATE" == "false" ]] && ARGS+=(--no-state-sync)
 
 echo "[apcbridge] Starting APC Bridge..."
 exec python3 /app/main.py "${ARGS[@]}"
